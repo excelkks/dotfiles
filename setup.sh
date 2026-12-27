@@ -60,5 +60,7 @@ create_symlink "$DOTFILES_DIR/.config/zsh" "$HOME/.config/zsh"
 create_symlink "$DOTFILES_DIR/.tmux.conf" "$HOME/.tmux.conf"
 create_symlink "$DOTFILES_DIR/.zshenv" "$HOME/.zshenv"
 
+create_symlink "$DOTFILES_DIR/.local/bin/pwd_w" "$HOME/.local/bin/pwd_w"
+
 echo "Dotfiles setup completed!"
 

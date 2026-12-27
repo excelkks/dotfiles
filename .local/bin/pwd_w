@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# pwd_w — 输出当前目录对应的 Samba 共享路径
+#   第一行: Windows UNC 路径   \\主机\共享名\子目录
+#   第二行: smb:// URL         smb://主机/共享名/子目录
+#
+# 用法: pwd_w [目录] [-c]
+#   -c  用 OSC 52 把第一行(Windows 路径)写入剪贴板
+#
+# 环境变量:
+#   SMB_CONF  Samba 配置, 默认 /etc/samba/smb.conf
+#   SMB_HOST  Windows 上用的主机名或 IP, 默认本机短主机名
+
+set -euo pipefail
+
+SMB_CONF="${SMB_CONF:-/etc/samba/smb.conf}"
+HOST="${SMB_HOST:-$( (hostname -s 2>/dev/null || uname -n) | cut -d. -f1 )}"
+USER_NAME="${USER:-$(id -un)}"
+
+COPY=0
+TARGET=""
+for arg in "$@"; do
+    case "$arg" in
+        -c) COPY=1 ;;
+        *)  TARGET="$arg" ;;
+    esac
+done
+
+[[ -n "$TARGET" ]] || TARGET="$PWD"
+DIR="$(realpath -- "$TARGET")"
+
+if [[ ! -r "$SMB_CONF" ]]; then
+    echo "pwd_w: 读不到 Samba 配置: $SMB_CONF" >&2
+    exit 1
+fi
+
+# 解析 smb.conf: 输出 "共享名<TAB>path" (只保留有 path 的段)
+shares="$(awk '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+    /^[ \t]*[#;]/ { next }
+    /^[ \t]*\[.*\][ \t]*$/ {
+        if (cur != "" && path != "") print cur "\t" path
+        cur = $0
+        sub(/^[ \t]*\[/, "", cur)
+        sub(/\][ \t]*$/, "", cur)
+        cur = trim(cur)
+        path = ""
+        next
+    }
+    /^[ \t]*[Pp][Aa][Tt][Hh][ \t]*=/ {
+        line = $0
+        sub(/^[^=]*=/, "", line)
+        path = trim(line)
+    }
+    END { if (cur != "" && path != "") print cur "\t" path }
+' "$SMB_CONF")"
+
+best_len=0
+best_share=""
+best_root=""
+
+while IFS=$'\t' read -r share rawpath; do
+    [[ -n "$share" && -n "$rawpath" ]] || continue
+    lshare="${share,,}"
+    case "$lshare" in
+        global|printers|print\$) continue ;;
+    esac
+
+    # 去掉包裹的引号
+    rawpath="${rawpath#\"}"; rawpath="${rawpath%\"}"
+    rawpath="${rawpath#\'}"; rawpath="${rawpath%\'}"
+
+    # %u 替换; [homes] 的共享名用用户名
+    if [[ "$rawpath" == *%u* ]]; then
+        [[ "$lshare" == "homes" ]] && share="$USER_NAME"
+        rawpath="${rawpath//%u/$USER_NAME}"
+    fi
+    # 其他未展开的变量(%H 等)跳过
+    [[ "$rawpath" == *%* ]] && continue
+
+    root="$(realpath -m -- "$rawpath" 2>/dev/null || echo "$rawpath")"
+    [[ "$root" != "/" ]] && root="${root%/}"
+
+    if [[ "$DIR" == "$root" || "$DIR" == "$root"/* ]]; then
+        if (( ${#root} > best_len )); then
+            best_len=${#root}
+            best_share="$share"
+            best_root="$root"
+        fi
+    fi
+done <<< "$shares"
+
+if [[ -z "$best_share" ]]; then
+    echo "pwd_w: $DIR 不在任何 Samba 共享目录下" >&2
+    exit 1
+fi
+
+if [[ "$best_root" == "/" ]]; then
+    rel="${DIR#/}"
+elif [[ "$DIR" == "$best_root" ]]; then
+    rel=""
+else
+    rel="${DIR#"$best_root"/}"
+fi
+
+win_rel="${rel//\//\\}"
+unc="\\\\${HOST}\\${best_share}"
+[[ -n "$rel" ]] && unc+="\\${win_rel}"
+url="smb://${HOST}/${best_share}"
+[[ -n "$rel" ]] && url+="/${rel}"
+
+printf '%s\n%s\n' "$unc" "$url"
+
+if (( COPY )); then
+    printf '\033]52;c;%s\a' "$(printf '%s' "$unc" | base64 -w0)"
+fi
